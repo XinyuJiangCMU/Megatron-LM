@@ -29,9 +29,10 @@ from megatron.core.transformer.transformer_layer import (
     get_transformer_layer_offset,
 )
 
+# NOTE: split TESpecProvider import from top-level `transformer_engine` package
+# import — on ROCm the latter is absent (NV wheel only) but TESpecProvider itself
+# is a Megatron wrapper that works without the top-level TE package for spec build.
 try:
-    import transformer_engine as te  # type: ignore[import-untyped]  # pylint: disable=unused-import
-
     from megatron.core.extensions.transformer_engine_spec_provider import TESpecProvider
 
     HAVE_TE = True
