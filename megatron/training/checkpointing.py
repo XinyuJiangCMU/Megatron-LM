@@ -312,9 +312,10 @@ def read_metadata(tracker_filename):
 
     # Get the max iteration retrieved across the ranks.
     if torch.distributed.is_initialized():
-        iters_cuda = torch.tensor([iteration], dtype=torch.long, device='cuda')
-        torch.distributed.all_reduce(iters_cuda, op=torch.distributed.ReduceOp.MAX)
-        max_iter = iters_cuda[0].item()
+        # PATCH(amd-mn): skip CUDA tensor + all_reduce + .item() — segfaults on multi-node
+        # due to torch_memory_saver tracking interfering with RDMA-pinned tensor.
+        # All ranks read the same NFS tracker file, so iteration is identical across ranks.
+        max_iter = iteration
 
         # We should now have all the same iteration.
         # If not, print a warning and chose the maximum
