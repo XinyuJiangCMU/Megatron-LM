@@ -13,17 +13,18 @@ from megatron.core.utils import nvtx_decorator
 
 
 @jit_fuser
-def swiglu(y):
+def swiglu(y, linear_offset=0.0):
     """Performs SwiGLU (Swish-Gated Linear Unit) activation function.
 
     Args:
         y (torch.Tensor): Input tensor to be split into two halves along the last dimension.
+        linear_offset: Optional linear offset added to the second (linear) half before gating.
 
     Returns:
-        torch.Tensor: Result of SwiGLU activation: SiLU(y1) * y2, where y1, y2 are the split halves.
+        torch.Tensor: Result of SwiGLU activation: SiLU(y1) * (y2 + linear_offset).
     """
     y_1, y_2 = torch.chunk(y, 2, -1)
-    return F.silu(y_1) * y_2
+    return F.silu(y_1) * (y_2 + linear_offset)
 
 
 @jit_fuser
@@ -42,9 +43,9 @@ def bias_swiglu(y, bias):
 
 
 @jit_fuser
-def weighted_swiglu(y, weights):
+def weighted_swiglu(y, weights, linear_offset=0.0):
     dtype = y.dtype
-    res = swiglu(y) * weights
+    res = swiglu(y, linear_offset) * weights
     return res.to(dtype)
 
 
@@ -52,12 +53,13 @@ def weighted_swiglu(y, weights):
 # gradient of actual gelu is:
 # 0.5 * (1. + torch.erf(x * 0.70710678)) + 0.3989423 * x * torch.exp(-0.5 * x * x)
 @jit_fuser
-def swiglu_back(g, y):
+def swiglu_back(g, y, linear_offset=0.0):
     """Computes the gradient for the SwiGLU activation function.
 
     Args:
         g (torch.Tensor): Gradient tensor from the subsequent layer.
         y (torch.Tensor): Input tensor that was used in the forward pass.
+        linear_offset (float, optional): Linear offset used in the forward pass. Defaults to 0.0.
 
     Returns:
         torch.Tensor: Gradient with respect to the input tensor, computed using the
@@ -65,7 +67,11 @@ def swiglu_back(g, y):
     """
     y_1, y_2 = torch.chunk(y, 2, -1)
     return torch.cat(
-        (g * torch.sigmoid(y_1) * (1 + y_1 * (1 - torch.sigmoid(y_1))) * y_2, g * F.silu(y_1)), -1
+        (
+            g * torch.sigmoid(y_1) * (1 + y_1 * (1 - torch.sigmoid(y_1))) * (y_2 + linear_offset),
+            g * F.silu(y_1),
+        ),
+        -1,
     )
 
 
@@ -87,12 +93,12 @@ def bias_swiglu_back(g, y, bias):
 
 
 @jit_fuser
-def weighted_swiglu_back(g, y, weights):
+def weighted_swiglu_back(g, y, weights, linear_offset=0.0):
     input_dtype = y.dtype
     w_dtype = weights.dtype
-    input_grad = swiglu_back(g * weights, y)
+    input_grad = swiglu_back(g * weights, y, linear_offset)
     # precison of w may be higher than y and g, so we need to cast g to w_dtype
-    weights_grad = swiglu(y) * g.to(w_dtype)
+    weights_grad = swiglu(y, linear_offset) * g.to(w_dtype)
     weights_grad = torch.sum(weights_grad, dim=-1, keepdim=True)
     return input_grad.to(input_dtype), weights_grad.to(w_dtype)
 
@@ -191,19 +197,19 @@ class SwiGLUFunction(torch.autograd.Function):
 class WeightedSwiGLUFunction(torch.autograd.Function):
     @staticmethod
     # bias is an optional argument
-    def forward(ctx, input, weights, fp8_input_store):
+    def forward(ctx, input, weights, fp8_input_store, linear_offset):
         input_for_backward = input.to(torch.float8_e4m3fn) if fp8_input_store else input
-        ctx.save_for_backward(input_for_backward, weights)
+        ctx.save_for_backward(input_for_backward, weights, linear_offset)
         ctx.ori_input_dtype = input.dtype
         ctx.fp8_input_store = fp8_input_store
-        return weighted_swiglu(input, weights)
+        return weighted_swiglu(input, weights, linear_offset)
 
     @staticmethod
     def backward(ctx, grad_output):
-        input, weights = ctx.saved_tensors
+        input, weights, linear_offset = ctx.saved_tensors
         input = input.to(ctx.ori_input_dtype) if ctx.fp8_input_store else input
-        tmp, wgrad = weighted_swiglu_back(grad_output, input, weights)
-        return tmp, wgrad, None
+        tmp, wgrad = weighted_swiglu_back(grad_output, input, weights, linear_offset)
+        return tmp, wgrad, None, None
 
 
 def bias_swiglu_impl(input, bias, fp8_input_store=False, cpu_offload_input=False):
@@ -236,17 +242,36 @@ def bias_swiglu_impl(input, bias, fp8_input_store=False, cpu_offload_input=False
     return output if len(ori_shape) == 2 else output.view(ori_shape[0], ori_shape[1], -1)
 
 
-def weighted_bias_swiglu_impl(input, bias, weights, fp8_input_store=False):
+def weighted_bias_swiglu_impl(
+    input, bias, weights, fp8_input_store=False, linear_offset=0.0, clamp_value=None
+):
     """
     Token-wise-weighted bias swiglu fusion.
+        input: [num_selected_experts * seq_len, hidden_size * 2]
+        bias: None
+        weights: [num_selected_experts * seq_len, 1]
+        fp8_input_store: bool
+        linear_offset: float, added to the linear half before gating
+        clamp_value: optional; gate half clamped to max=clamp_value, linear half to [-clamp_value, clamp_value]
+        output: [num_selected_experts * seq_len, hidden_size]
     """
     ori_shape = input.shape
     assert len(ori_shape) in [2, 3]
+    if clamp_value is not None:
+        x_glu, x_linear = input.chunk(2, -1)
+        input = torch.cat(
+            (
+                x_glu.clamp(min=None, max=clamp_value),
+                x_linear.clamp(min=-clamp_value, max=clamp_value),
+            ),
+            -1,
+        )
     input = input.view(-1, ori_shape[-1])
+    linear_offset = torch.tensor(linear_offset, dtype=input.dtype, device=input.device)
     if bias is not None:
         raise NotImplementedError("Bias is not supported for weighted swiglu fusion")
     else:
-        output = WeightedSwiGLUFunction.apply(input, weights, fp8_input_store)
+        output = WeightedSwiGLUFunction.apply(input, weights, fp8_input_store, linear_offset)
 
     return output if len(ori_shape) == 2 else output.view(ori_shape[0], ori_shape[1], -1)
 
